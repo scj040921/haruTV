@@ -1,8 +1,8 @@
 "use client";
 import Link from "next/link";
 import Image from "next/image";
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { Icon, type IconName } from "./icon";
 import { ThemeToggle } from "./theme";
 import { requestShowDownloadManager } from "./download-manager";
@@ -31,16 +31,17 @@ const items: { href: string; label: string; icon: IconName }[] = [
 export function DesktopShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const search = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState("");
   const [desktop, setDesktop] = useState(false);
   const count = useAppStore((s) => s.selectedKeys.length);
   useEffect(() => {
     setDesktop(Boolean(window.haruDesktop));
     const key = (e: KeyboardEvent) => {
+      if (e.isComposing || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        search.current?.focus();
+        const input = document.querySelector<HTMLInputElement>('[aria-label="全局搜索影片"]');
+        input?.focus();
+        input?.select();
       }
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
@@ -64,6 +65,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
               : "现在观看";
   return (
     <div className="haru-app">
+      <a href="#haru-main-content" className="haru-skip-link">跳到主要内容</a>
       <aside className="haru-sidebar">
         <Link href="/" className="haru-brand">
           <Image src="/harutv.svg" alt="" width="38" height="38" />
@@ -136,26 +138,7 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
             </button>
             <span>{title}</span>
           </div>
-          <form
-            className="haru-toolbar-search"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (query.trim())
-                router.push(
-                  "/?s=" + encodeURIComponent(query.trim().slice(0, 100)),
-                );
-            }}
-          >
-            <Icon name="search" />
-            <input
-              ref={search}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索影片"
-              aria-label="全局搜索影片"
-            />
-            <kbd>Ctrl K</kbd>
-          </form>
+          <Suspense fallback={<div className="haru-toolbar-search" />}><GlobalSearch /></Suspense>
           <ThemeToggle />
           {desktop && (
             <div className="haru-window-actions">
@@ -181,6 +164,8 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
           )}
         </header>
         <div
+          id="haru-main-content"
+          tabIndex={-1}
           className={
             "haru-content " + (pathname === "/watch" ? "haru-watching" : "")
           }
@@ -189,5 +174,31 @@ export function DesktopShell({ children }: { children: React.ReactNode }) {
         </div>
       </div>
     </div>
+  );
+}
+
+function GlobalSearch() {
+  const params = useSearchParams();
+  const router = useRouter();
+  const input = useRef<HTMLInputElement>(null);
+  const urlQuery = params.get('s') || '';
+  const [query, setQuery] = useState(urlQuery);
+  useEffect(() => setQuery(urlQuery), [urlQuery]);
+  return (
+    <form className="haru-toolbar-search" role="search" onSubmit={(e) => {
+      e.preventDefault();
+      const value = query.trim().slice(0, 100);
+      if (value) router.push('/?s=' + encodeURIComponent(value));
+      else input.current?.focus();
+    }}>
+      <Icon name="search" />
+      <input ref={input} value={query} maxLength={100} onChange={(e) => setQuery(e.target.value)}
+        placeholder="搜索影片" aria-label="全局搜索影片" />
+      {query ? (
+        <button type="button" aria-label="清空全局搜索" onClick={() => { setQuery(''); input.current?.focus(); }}>
+          <Icon name="close" />
+        </button>
+      ) : <kbd>Ctrl K</kbd>}
+    </form>
   );
 }

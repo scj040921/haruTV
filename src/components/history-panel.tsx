@@ -16,7 +16,8 @@ import {
   MAX_HISTORY,
   type HistoryEntry,
 } from '@/lib/db';
-import { buildWatchUrl, cn, formatRelativeTime, formatTime } from '@/lib/utils';
+import { cn, formatRelativeTime, formatTime } from '@/lib/utils';
+import { buildHistoryWatchUrl } from '@/lib/history';
 import { useToast } from './toast';
 import { resolveSource, useAppStore } from '@/lib/store';
 
@@ -149,14 +150,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
     item.playbackPosition > 10 && item.duration > 0 && item.playbackPosition < item.duration * 0.95;
   const percent = hasPercent ? Math.round((item.playbackPosition / item.duration) * 100) : 0;
 
-  const href = buildWatchUrl({
-    sourceKey: item.sourceKey,
-    vodId: item.vodId,
-    index: item.episodeIndex,
-    title: item.title,
-    sourceUrl: source?.url,
-    detail: source?.detail,
-  });
+  const href = buildHistoryWatchUrl(item, source);
 
   const remove = () => {
     void removeHistory(item.sourceKey, item.vodId).then(() => {
@@ -165,18 +159,7 @@ function HistoryItem({ item }: { item: HistoryEntry }) {
         action: {
           label: '撤销',
           onClick: () => {
-            void upsertHistory({
-              sourceKey: item.sourceKey,
-              sourceUrl: item.sourceUrl,
-              vodId: item.vodId,
-              title: item.title,
-              pic: item.pic,
-              episodeIndex: item.episodeIndex,
-              totalEpisodes: item.totalEpisodes,
-              playbackPosition: item.playbackPosition,
-              duration: item.duration,
-              timestamp: item.timestamp,
-            }).then(() => toast('已恢复', 'success'));
+            void upsertHistory({ ...item }).then(() => toast('已恢复', 'success'));
           },
         },
       });

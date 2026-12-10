@@ -315,10 +315,19 @@
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scroll-snap-type: x proximity;
+  scroll-padding-inline: 2px;
   scrollbar-width: thin;
   scrollbar-color: rgb(var(--c-line)) transparent;
   padding: 4px 2px 15px;
   margin: -4px -2px -15px;
+}
+.discovery-shelf-actions button:disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+.discovery-card:focus-visible .discovery-card-action {
+  opacity: 1;
+  transform: translateY(0);
 }
 .discovery-rail > .discovery-card {
   flex: 0 0 calc((100% - 90px) / 6);

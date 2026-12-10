@@ -7,15 +7,18 @@ const {
   Menu,
 } = require("electron");
 const { spawn } = require("node:child_process");
-const { randomBytes } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
+const { readDesktopSettings, assertPortAvailable, restoreWindowBounds, validPort } = require('./runtime.cjs');
 let server,
   win,
   origin,
   stopping = false;
 app.setName("haruTV");
+// Isolated development/smoke profiles never touch the installed app's data.
+if (process.env.HARUTV_USER_DATA_DIR)
+  app.setPath('userData', path.resolve(process.env.HARUTV_USER_DATA_DIR));
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on("second-instance", () => {
@@ -47,12 +50,11 @@ else {
     const data = app.getPath("userData");
     fs.mkdirSync(data, { recursive: true });
     const settingsFile = path.join(data, "desktop.json");
-    let settings;
-    try {
-      settings = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
-    } catch {
-      settings = { password: randomBytes(32).toString("hex"), port: 17834 };
-      fs.writeFileSync(settingsFile, JSON.stringify(settings));
+    const settings = readDesktopSettings(settingsFile);
+    if (process.env.HARUTV_PORT) {
+      const port = Number(process.env.HARUTV_PORT);
+      if (!validPort(port)) throw new Error('HARUTV_PORT 必须是 1024–65535 之间的整数。');
+      settings.port = port;
     }
     const presets = require("./source-presets.json");
     origin = `http://127.0.0.1:${settings.port}`;
@@ -62,6 +64,7 @@ else {
     const serverFile = path.join(serverRoot, "server.js");
     if (!fs.existsSync(serverFile))
       throw new Error("请先运行 npm run build:desktop，生成 haruTV 桌面服务。");
+    await assertPortAvailable(settings.port);
     // The service is loopback-only. Renderer never receives the local access password.
     server = spawn(process.execPath, [serverFile], {
       cwd: serverRoot,
@@ -117,7 +120,8 @@ else {
       exited = true;
     });
     let ready = false;
-    for (let i = 0; i < 160; i++) {
+    const deadline = Date.now() + 40_000;
+    while (Date.now() < deadline) {
       if (exited) throw startupFailure();
       try {
         const r = await request(origin + "/api/status");
@@ -159,32 +163,18 @@ else {
           },
         }),
     );
-    let bounds = { width: 1360, height: 900 };
+    const workArea = require('electron').screen.getPrimaryDisplay().workAreaSize;
+    let bounds = restoreWindowBounds(null, workArea);
     try {
       const b = JSON.parse(
         fs.readFileSync(path.join(data, "window.json"), "utf8"),
       );
-      bounds = {
-        width: Math.max(
-          960,
-          Math.min(
-            b.width || 1360,
-            require("electron").screen.getPrimaryDisplay().workAreaSize.width,
-          ),
-        ),
-        height: Math.max(
-          640,
-          Math.min(
-            b.height || 900,
-            require("electron").screen.getPrimaryDisplay().workAreaSize.height,
-          ),
-        ),
-      };
+      bounds = restoreWindowBounds(b, workArea);
     } catch {}
     win = new BrowserWindow({
       ...bounds,
-      minWidth: 860,
-      minHeight: 600,
+      minWidth: Math.min(860, workArea.width),
+      minHeight: Math.min(600, workArea.height),
       title: "haruTV",
       backgroundColor: "#181c1a",
       frame: false,
@@ -248,11 +238,14 @@ else {
       }
     });
     win.on("close", () => {
-      if (!win.isMaximized())
+      if (!win.isMaximized() && !win.isMinimized()) {
+        try {
         fs.writeFileSync(
           path.join(data, "window.json"),
           JSON.stringify(win.getBounds()),
         );
+        } catch { /* A read-only profile must not prevent closing the app. */ }
+      }
     });
     win.once("ready-to-show", () => win.show());
     await win.loadURL(origin);

@@ -189,6 +189,23 @@ button:disabled {
   margin-left: 224px;
   min-height: 100vh;
 }
+.haru-skip-link {
+  position: fixed;
+  left: 240px;
+  top: 8px;
+  z-index: 100;
+  padding: 10px 16px;
+  background: rgb(var(--c-accent));
+  color: rgb(var(--c-on-accent));
+  border-radius: 8px;
+  transform: translateY(-160%);
+}
+.haru-skip-link:focus {
+  transform: translateY(0);
+}
+.haru-content:focus {
+  outline: none;
+}
 .haru-toolbar {
   height: 68px;
   display: flex;
@@ -251,6 +268,21 @@ button:disabled {
   font-size: 9px;
   white-space: nowrap;
   color: rgb(var(--c-faint));
+}
+.haru-toolbar-search:focus-within {
+  border-color: rgb(var(--c-accent) / 0.6);
+  box-shadow: 0 0 0 2px rgb(var(--c-accent) / 0.1);
+}
+.haru-toolbar-search button {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+}
+.haru-toolbar-search button:hover {
+  background: rgb(var(--c-hover));
 }
 .haru-window-actions {
   display: flex;

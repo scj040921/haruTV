@@ -38,6 +38,7 @@ function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): S
     if (done) return;
     done = true;
     const blob = new Blob(chunks.map((c) => c.buffer as ArrayBuffer));
+    chunks.length = 0;
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -57,7 +58,8 @@ function memoryTarget(filename: string, confirmOverBytes = 500 * 1024 * 1024): S
           throw new Error('用户取消了下载（内存超限）');
         }
       }
-      chunks.push(data);
+      // A transmuxer may reuse its buffer; retain only this view's bytes.
+      chunks.push(new Uint8Array(data));
     },
     async close() {
       flush();
@@ -85,7 +87,7 @@ export async function pickSaveTarget(filename: string, estimatedBytes?: number):
           }) => Promise<{ createWritable: () => Promise<WritableStream> }>;
         }
       ).showSaveFilePicker;
-      const handle = await picker({ suggestedName: filename });
+      const handle = await picker.call(window, { suggestedName: filename });
       const writable = await handle.createWritable();
       const writer = writable.getWriter();
       return {

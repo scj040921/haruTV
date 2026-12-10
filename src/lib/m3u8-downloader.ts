@@ -37,9 +37,18 @@ export class PauseResumeController {
     return this.paused;
   }
 
-  async waitIfPaused(): Promise<void> {
+  async waitIfPaused(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (!this.paused) return;
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
+    await new Promise<void>((resolve, reject) => {
+      const finish = () => { signal?.removeEventListener('abort', cancel); resolve(); };
+      const cancel = () => {
+        this.waiters = this.waiters.filter((waiter) => waiter !== finish);
+        reject(signal?.reason);
+      };
+      this.waiters.push(finish);
+      signal?.addEventListener('abort', cancel, { once: true });
+    });
   }
 
   destroy(): void {
@@ -202,7 +211,8 @@ async function runStreamingJob(ctx: {
     format === 'MP4' ? new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration }) : undefined;
   for (let i = 1; i <= total; i++) {
     if (signal.aborted) return;
-    await pause.waitIfPaused();
+    await pause.waitIfPaused(signal);
+    signal.throwIfAborted();
     const buffer = await fetchSegmentWithRetry(parsed.segments[i - 1].url, i, signal);
     if (!buffer) return;
     let data: ArrayBuffer = buffer;
@@ -273,10 +283,11 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true });
+      parsed = await parseM3u8Playlist(playlistUrl, 0, undefined, { stripLeadAd: true, signal: jobSignal });
       lastErr = undefined;
       break;
     } catch (err) {
+      if (jobSignal.aborted) throw err;
       lastErr = err;
     }
   }
@@ -318,10 +329,14 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   const worker = async (): Promise<void> => {
     while (cursor < total) {
       if (jobSignal.aborted) return;
-      await pause.waitIfPaused();
+      await pause.waitIfPaused(jobSignal);
+      jobSignal.throwIfAborted();
+      // Other workers can reserve the final segment while this worker awaits.
+      if (cursor >= total) return;
       const index = ++cursor; // 1 基
       if (jobSignal.aborted) return;
-      await pause.waitIfPaused();
+      await pause.waitIfPaused(jobSignal);
+      jobSignal.throwIfAborted();
       const cached = await cache.match(new Request(chunkKey(index)));
       if (cached) {
         // 已在恢复预统计里计入，不再累加——否则续传时进度重复计数超过 100%
@@ -361,7 +376,8 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
     const transmuxer = new StreamingTransmuxer(target, { durationSeconds: parsed.totalDuration });
     for (let i = 1; i <= total; i++) {
       if (jobSignal.aborted) return;
-      await pause.waitIfPaused();
+      await pause.waitIfPaused(jobSignal);
+      jobSignal.throwIfAborted();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
       let data = await resp.arrayBuffer();
@@ -374,7 +390,8 @@ export async function runDownloadJob(opts: DownloadJobOptions): Promise<void> {
   } else {
     for (let i = 1; i <= total; i++) {
       if (jobSignal.aborted) return;
-      await pause.waitIfPaused();
+      await pause.waitIfPaused(jobSignal);
+      jobSignal.throwIfAborted();
       const resp = await cache.match(new Request(chunkKey(i)));
       if (!resp) throw new Error(`分片 ${i} 缓存丢失，请重试`);
       let data = await resp.arrayBuffer();

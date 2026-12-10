@@ -1,6 +1,7 @@
 'use client';
 import Link from 'next/link';
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useQuery } from '@tanstack/react-query';
 import { CONTENT_KINDS, discoverySearch, type DiscoveryFilters } from '@/lib/discovery';
 import { loadDiscovery } from '@/lib/discovery-client';
@@ -15,7 +16,9 @@ import {
 } from './discovery-card';
 import { BrandEntry } from './brand-entry';
 import { HomeWelcome } from './home-welcome';
-import { RecommendSection } from './douban-section';
+import { useInView } from './use-in-view';
+
+const RecommendSection = dynamic(() => import('./douban-section').then((m) => m.RecommendSection));
 
 const SHELVES: { title: string; description: string; filters: Partial<DiscoveryFilters> }[] = [
   { title: '大家正在看', description: '从近期热门电影开始', filters: { kind: 'movie', sort: 'U' } },
@@ -63,6 +66,8 @@ function Shelf({
   onPick: (title: string) => void;
 }) {
   const track = useRef<HTMLDivElement>(null);
+  const { ref, inView } = useInView<HTMLElement>(true, 100);
+  const [edges, setEdges] = useState({ start: true, end: true });
   const scroll = (direction: number) => {
     if (!track.current) return;
     track.current.scrollBy({
@@ -76,19 +81,33 @@ function Shelf({
     queryFn: ({ signal }) => loadDiscovery(`${query}&count=18`, signal),
     staleTime: 30 * 60 * 1000,
     retry: false,
+    enabled: inView || shelf === SHELVES[0],
   });
+  useEffect(() => {
+    const el = track.current;
+    if (!el) return;
+    const update = () => setEdges({
+      start: el.scrollLeft <= 3,
+      end: el.scrollLeft + el.clientWidth >= el.scrollWidth - 3,
+    });
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => { el.removeEventListener('scroll', update); observer.disconnect(); };
+  }, [result.data]);
   return (
-    <section className="discovery-shelf" aria-label={shelf.title}>
+    <section ref={ref} className="discovery-shelf" aria-label={shelf.title}>
       <div className="discovery-section-heading">
         <div>
           <h2>{shelf.title}</h2>
           <p>{shelf.description}</p>
         </div>
         <div className="discovery-shelf-actions">
-          <button aria-label={`向前浏览${shelf.title}`} onClick={() => scroll(-1)}>
+          <button aria-label={`向前浏览${shelf.title}`} disabled={edges.start} onClick={() => scroll(-1)}>
             ‹
           </button>
-          <button aria-label={`向后浏览${shelf.title}`} onClick={() => scroll(1)}>
+          <button aria-label={`向后浏览${shelf.title}`} disabled={edges.end} onClick={() => scroll(1)}>
             ›
           </button>
           <Link href={`/browse?${query}`}>
@@ -103,7 +122,7 @@ function Shelf({
       ) : !result.data.items.length ? (
         <DiscoveryNotice />
       ) : (
-        <div ref={track} className="discovery-rail">
+        <div ref={track} className="discovery-rail" tabIndex={0} role="group" aria-label={`${shelf.title}影片列表`}>
           {result.data.items.map((item, index) => (
             <DiscoveryCard
               key={item.id}
@@ -122,6 +141,7 @@ export function DiscoveryHome({ onPick }: { onPick: (title: string) => void }) {
   const source = useAppStore((s) => s.recommendSource);
   const mode = useAppStore((s) => s.imageProxyMode);
   const proxy = useAppStore((s) => s.customImageProxy);
+  const extra = useInView<HTMLElement>(enabled, 100);
   const hero = useQuery({
     queryKey: ['discovery-shelf', discoverySearch(SHELVES[0].filters)],
     queryFn: ({ signal }) =>
@@ -258,14 +278,14 @@ export function DiscoveryHome({ onPick }: { onPick: (title: string) => void }) {
       {enabled &&
         SHELVES.slice(2).map((shelf) => <Shelf key={shelf.title} shelf={shelf} onPick={onPick} />)}
       {enabled && source !== 'douban' && (
-        <section className="discovery-extra">
+        <section ref={extra.ref} className="discovery-extra">
           <div className="discovery-section-heading">
             <div>
               <h2>{source === 'bangumi' ? '新番放送' : '本周热榜'}</h2>
               <p>你在设置中选择的推荐频道</p>
             </div>
           </div>
-          <RecommendSection onPick={onPick} />
+          {extra.inView ? <RecommendSection onPick={onPick} /> : <DiscoverySkeleton />}
         </section>
       )}
       <DiscoveryAttribution />

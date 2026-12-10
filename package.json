@@ -1,6 +1,6 @@
 {
   "name": "harutv",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "haruTV — 留一点时间，给好故事",
   "license": "AGPL-3.0-or-later",
@@ -11,6 +11,7 @@
     "lint": "eslint src",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:desktop": "node scripts/smoke-desktop.cjs",
     "desktop": "electron .",
     "desktop:dev": "node scripts/desktop-dev.cjs",
     "build:desktop": "node scripts/build-desktop.cjs",

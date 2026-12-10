@@ -2,6 +2,8 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 import { SESSION_COOKIE, signSession } from '@/lib/auth';
 import type { SearchResponse, SearchStreamEvent, SourceConfig } from '@/lib/types';
+// These tests mock upstream responses; keep name resolution deterministic too.
+vi.mock('node:dns/promises', () => ({ default: { lookup: async () => [{ address: '93.184.216.34', family: 4 }] } }));
 
 /**
  * 聚合搜索接口单测：跨源聚合、同源去重、精确命中置顶、成人内容过滤、
@@ -36,7 +38,7 @@ function mockUpstream(): void {
   vi.stubGlobal('fetch', fn);
 }
 
-function makeRequest(body: unknown, stream = false): Request {
+function makeRequest(body: unknown, stream = false, signal?: AbortSignal): Request {
   const { token } = signSession();
   return new Request(`https://local.test/api/search${stream ? '?stream=1' : ''}`, {
     method: 'POST',
@@ -45,6 +47,7 @@ function makeRequest(body: unknown, stream = false): Request {
       cookie: `${SESSION_COOKIE}=${token}`,
     },
     body: JSON.stringify(body),
+    signal,
   });
 }
 
@@ -62,6 +65,72 @@ afterEach(() => {
 });
 
 describe('POST /api/search', () => {
+  it('aborts upstream work when the stream reader disconnects and does not cache cancelled failures', async () => {
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let upstreamSignal!: AbortSignal;
+    vi.stubGlobal('fetch', vi.fn((_input, init) => new Promise((_resolve, reject) => {
+      upstreamSignal = init.signal;
+      upstreamSignal.addEventListener('abort', () => reject(upstreamSignal.reason), { once: true });
+      started();
+    })));
+    const body = { wd: '取消测试', sources: [{ key: 'cancel', name: '测试源', url: 'https://93.184.216.34/stream-cancel' }] };
+    const response = await POST(makeRequest(body, true));
+    await ready;
+    await response.body!.cancel();
+    await vi.waitFor(() => expect(upstreamSignal.aborted).toBe(true));
+    const nextFetch = vi.fn().mockResolvedValue(new Response(cmsList([{ vod_id: 1, vod_name: '取消测试' }])));
+    vi.stubGlobal('fetch', nextFetch);
+    const retried = await POST(makeRequest(body));
+    expect((await retried.json()).list).toHaveLength(1);
+    expect(nextFetch).toHaveBeenCalledOnce();
+  });
+
+  it('propagates request cancellation to a non-streaming search', async () => {
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    let upstreamSignal!: AbortSignal;
+    vi.stubGlobal('fetch', vi.fn((_input, init) => new Promise((_resolve, reject) => {
+      upstreamSignal = init.signal;
+      upstreamSignal.addEventListener('abort', () => reject(upstreamSignal.reason), { once: true });
+      started();
+    })));
+    const abort = new AbortController();
+    const response = POST(makeRequest({ wd: '取消测试', sources: [{ key: 'cancel-json', name: '源', url: 'https://93.184.216.34/json-cancel' }] }, false, abort.signal));
+    await ready;
+    abort.abort();
+    expect((await response).status).toBe(499);
+    expect(upstreamSignal.aborted).toBe(true);
+  });
+
+  it('never starts an upstream request for an already cancelled search', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    const response = await POST(makeRequest({ wd: 'x', sources: SOURCES }, true, AbortSignal.abort()));
+    expect(response.status).toBe(499);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([null, [], { wd: 42 }, { wd: {} }, { wd: '测试', sources: [null] },
+    { wd: '测试', sources: [{ key: 'a', name: 'a', url: 123 }] },
+    { wd: '测试', sources: [{ key: '', name: 'a', url: 'https://example.com' }] },
+  ])('rejects malformed request data with 400 instead of throwing (%j)', async (body) => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    expect((await POST(makeRequest(body))).status).toBe(400);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse old source keys or names after re-importing the same URL', async () => {
+    mockUpstream();
+    const original = { ...SOURCES[0], url: SOURCES[0].url + '/identity' };
+    await (await POST(makeRequest({ wd: '测试剧', sources: [original] }))).json();
+    const imported = { ...original, key: 'reimported', name: '重新导入的源' };
+    const data = await (await POST(makeRequest({ wd: '测试剧', sources: [imported] }))).json() as SearchResponse;
+    expect(data.list.length).toBeGreaterThan(0);
+    expect(data.list.every((item) => item.sourceKey === imported.key && item.sourceName === imported.name)).toBe(true);
+  });
+
   it('聚合多源结果：同源去重、成人内容过滤、失败源进 failures', async () => {
     mockUpstream();
     const res = await POST(makeRequest({ wd: '测试剧', sources: SOURCES, filterAdult: true }));

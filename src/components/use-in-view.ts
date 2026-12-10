@@ -30,9 +30,13 @@ export function useInView<T extends HTMLElement>(enabled = true, delayMs = 500) 
     // rootMargin 提前 120px：卡片刚露头就开始争取首屏的点亮时间，但不至于提前太多
     const observer = new IntersectionObserver(
       (entries) => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
         if (!entries.some((entry) => entry.isIntersecting)) return;
-        observer.disconnect();
-        timer = setTimeout(() => setInView(true), delayMs);
+        timer = setTimeout(() => {
+          setInView(true);
+          observer.disconnect();
+        }, delayMs);
       },
       { rootMargin: '120px' }
     );

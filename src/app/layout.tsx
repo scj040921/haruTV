@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from 'next';
 import './globals.css';
 import './haru.css';
 import './discovery.css';
+import './immersion.css';
 import { DesktopShell } from '@/components/desktop-shell';
 import { Providers } from '@/components/providers';
 

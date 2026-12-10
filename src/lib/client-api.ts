@@ -88,32 +88,35 @@ async function consumeNdjson<T>(res: Response, onEvent: (event: T) => void): Pro
   const consume = (line: string) => {
     const text = line.trim();
     if (!text) return;
-    try {
-      onEvent(JSON.parse(text) as T);
-    } catch {
-      // 坏行跳过，不影响其余结果
-    }
+    let event: T;
+    try { event = JSON.parse(text) as T; } catch { return; }
+    onEvent(event);
   };
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let idx: number;
-    while ((idx = buffer.indexOf('\n')) >= 0) {
-      consume(buffer.slice(0, idx));
-      buffer = buffer.slice(idx + 1);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx: number;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        consume(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 1);
+      }
     }
+    buffer += decoder.decode();
+    consume(buffer);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
   }
-  buffer += decoder.decode();
-  consume(buffer);
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   let res: Response;
   try {
     res = await fetch(url, init);
   } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (init?.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) throw err;
     throw new ApiError('网络请求失败，请检查网络连接', 0);
   }
   throwForAuthStatus(res);
@@ -127,7 +130,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(msg, res.status);
   }
-  return (await res.json()) as T;
+  try { return (await res.json()) as T; }
+  catch (err) {
+    if (init?.signal?.aborted) throw err;
+    throw new ApiError('服务返回了无法识别的数据，请稍后重试', res.status);
+  }
 }
 
 export const api = {
@@ -498,8 +505,8 @@ async function searchStream(
   throwForAuthStatus(res);
   if (!res.ok || !res.body) throw new ApiError(`请求失败 (${res.status})`, res.status);
 
-  // done 事件缺失（流被截断）时退化为空结果，不让整次搜索报错
-  let final: SearchResponse = { list: [], failures: [] };
+  // A truncated stream keeps the source rows and offers a retry.
+  let final: SearchResponse | null = null;
   await consumeNdjson<SearchStreamEvent>(res, (event) => {
     if (event.type === 'source') {
       onSource(event);
@@ -507,6 +514,7 @@ async function searchStream(
       final = { list: event.list, failures: event.failures };
     }
   });
+  if (!final) throw new ApiError('搜索连接中断，已收到的结果会保留，请重试', 0);
   return final;
 }
 

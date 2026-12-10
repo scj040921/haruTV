@@ -3,6 +3,8 @@ import type { SourceConfig } from './types';
 // 仅类型引入：store.ts 运行时会引用本模块，反向只取类型不会形成运行时循环
 import type { LiveProbeEntry } from './store';
 import { PERSIST_KEY, flushPendingPersist } from './persist-storage';
+import { finiteSeconds, mergeHistoryEntry } from './history';
+import { parseConfigBackup } from './config-transfer';
 
 /**
  * IndexedDB 持久化（替代旧版 localStorage 数据库）：
@@ -18,6 +20,8 @@ export interface HistoryEntry {
   id: string;
   sourceKey: string;
   sourceUrl?: string;
+  sourceDetail?: string;
+  directUrl?: string;
   vodId: string;
   title: string;
   pic?: string;
@@ -25,6 +29,7 @@ export interface HistoryEntry {
   totalEpisodes: number;
   playbackPosition: number;
   duration: number;
+  completed?: boolean;
   timestamp: number;
 }
 
@@ -101,38 +106,47 @@ export const MAX_SEARCH_HISTORY = 10;
 
 export async function upsertHistory(entry: Omit<HistoryEntry, 'id'>): Promise<void> {
   const id = `${entry.sourceKey}_${entry.vodId}`;
-  const existing = await db.history.get(id);
-  const merged: HistoryEntry = {
-    ...existing,
-    ...entry,
-    id,
-    playbackPosition: entry.playbackPosition > 10 ? entry.playbackPosition : existing?.playbackPosition ?? 0,
-    duration: entry.duration || existing?.duration || 0,
-    timestamp: Date.now(),
-  };
-  await db.history.put(merged);
-  // 淘汰最旧记录
-  const count = await db.history.count();
-  if (count > MAX_HISTORY) {
-    const oldest = await db.history.orderBy('timestamp').limit(count - MAX_HISTORY).toArray();
-    await db.history.bulkDelete(oldest.map((o) => o.id));
-  }
+  await db.transaction('rw', db.history, db.progress, async () => {
+    const existing = await db.history.get(id);
+    const saved = await db.progress.get(progressKeyOf(entry.sourceKey, entry.vodId, entry.episodeIndex));
+    await db.history.put(mergeHistoryEntry(existing, entry, saved));
+    // 淘汰最旧记录
+    const count = await db.history.count();
+    if (count > MAX_HISTORY) {
+      const oldest = await db.history.orderBy('timestamp').limit(count - MAX_HISTORY).toArray();
+      await db.history.bulkDelete(oldest.map((o) => o.id));
+    }
+  });
 }
 
 export async function updateHistoryProgress(
   sourceKey: string,
   vodId: string,
   position: number,
-  duration: number
+  duration: number,
+  episodeIndex: number,
+  force = false,
 ): Promise<void> {
+  if (!Number.isFinite(position) || position < 0 || !finiteSeconds(duration)) return;
   const id = `${sourceKey}_${vodId}`;
-  const existing = await db.history.get(id);
-  if (!existing) return;
-  if (Math.abs(existing.playbackPosition - position) < 2 && Math.abs(existing.duration - duration) < 2) return;
-  await db.history.update(id, {
-    playbackPosition: position,
-    duration,
-    timestamp: Date.now(),
+  await db.transaction('rw', db.history, async () => {
+    const existing = await db.history.get(id);
+    // Late cleanup from the previous player must not change the new episode.
+    if (!existing || existing.episodeIndex !== episodeIndex || existing.completed) return;
+    if (!force && Math.abs(existing.playbackPosition - position) < 2 && Math.abs(existing.duration - duration) < 2) return;
+    await db.history.update(id, {
+      playbackPosition: Math.min(position, duration), duration, timestamp: Date.now(),
+    });
+  });
+}
+
+export async function markHistoryCompleted(sourceKey: string, vodId: string, episodeIndex: number): Promise<void> {
+  await db.transaction('rw', db.history, db.progress, async () => {
+    await db.progress.delete(progressKeyOf(sourceKey, vodId, episodeIndex));
+    const id = `${sourceKey}_${vodId}`;
+    const existing = await db.history.get(id);
+    if (existing?.episodeIndex === episodeIndex)
+      await db.history.update(id, { completed: true, timestamp: Date.now() });
   });
 }
 
@@ -149,13 +163,13 @@ export function progressKeyOf(sourceKey: string, vodId: string, episodeIndex: nu
   return `${sourceKey}_${vodId}_${episodeIndex}`;
 }
 
-export async function saveProgress(sourceKey: string, vodId: string, episodeIndex: number, position: number, duration: number): Promise<void> {
-  if (!duration || position < 1) return;
-  await db.progress.put({
-    key: progressKeyOf(sourceKey, vodId, episodeIndex),
-    position,
-    duration,
-    updatedAt: Date.now(),
+export async function saveProgress(sourceKey: string, vodId: string, episodeIndex: number, position: number, duration: number, force = false): Promise<void> {
+  if (!Number.isFinite(position) || position < 0 || !finiteSeconds(duration)) return;
+  await db.transaction('rw', db.progress, async () => {
+    const key = progressKeyOf(sourceKey, vodId, episodeIndex);
+    const existing = await db.progress.get(key);
+    if (!force && existing && Math.abs(existing.position - position) < 2 && Math.abs(existing.duration - duration) < 2) return;
+    await db.progress.put({ key, position: Math.min(position, duration), duration, updatedAt: Date.now() });
   });
 }
 
@@ -211,11 +225,14 @@ export async function clearLiveProbeResultsDb(): Promise<void> {
 export async function exportConfig(): Promise<string> {
   // 导出前 flush：把节流缓冲中的最新设置落盘，避免导出的是 800ms 前的旧快照
   flushPendingPersist();
-  const history = await db.history.toArray();
+  const { history, progress } = await db.transaction('r', db.history, db.progress, async () => ({
+    history: await db.history.toArray(), progress: await db.progress.toArray(),
+  }));
   const settings = localStorage.getItem(PERSIST_KEY);
 
   const data: Record<string, unknown> = {
     viewingHistory: JSON.stringify(history),
+    playbackProgress: JSON.stringify(progress),
   };
   if (settings) data[PERSIST_KEY] = settings;
 
@@ -228,40 +245,32 @@ export async function exportConfig(): Promise<string> {
 }
 
 export async function importConfig(content: string): Promise<void> {
-  const config = JSON.parse(content) as {
-    name?: string;
-    data?: Record<string, string>;
-  };
-  if (!['haruTV-Settings', 'LibreTV-Settings'].includes(config.name || '')) throw new Error('配置文件格式不正确');
-  const data = config.data || {};
-
-  if (typeof data[PERSIST_KEY] === 'string') {
-    // 关键：先 flush 节流缓冲中的旧状态再写导入配置，否则缓冲会在
-    // 之后 flush 时用导入前的旧状态覆盖刚写入的配置（导入静默丢失）
-    flushPendingPersist();
-    localStorage.setItem(PERSIST_KEY, data[PERSIST_KEY]);
-  }
-
-  if (typeof data['viewingHistory'] === 'string') {
-    // 兼容旧版历史结构（含全集 URL 列表），只迁移定位信息
-    const legacy = JSON.parse(data['viewingHistory']) as Record<string, unknown>[];
-    for (const item of legacy.slice(0, MAX_HISTORY)) {
-      const sourceKey = String(item.sourceCode || item.sourceName || '');
-      const vodId = String(item.vod_id || '');
-      const title = String(item.title || '未知视频');
-      if (!sourceKey || !vodId) continue;
-      const totalEpisodes = Array.isArray(item.episodes) ? item.episodes.length : 0;
-      await upsertHistory({
-        sourceKey,
-        vodId,
-        title,
-        episodeIndex: typeof item.episodeIndex === 'number' ? item.episodeIndex : 0,
-        totalEpisodes,
-        playbackPosition: typeof item.playbackPosition === 'number' ? item.playbackPosition : 0,
-        duration: typeof item.duration === 'number' ? item.duration : 0,
-        timestamp: typeof item.timestamp === 'number' ? item.timestamp : Date.now(),
-      });
+  const backup = parseConfigBackup(content, PERSIST_KEY);
+  flushPendingPersist();
+  const previous = localStorage.getItem(PERSIST_KEY);
+  let changedSettings = false;
+  try {
+    await db.transaction('rw', db.history, db.progress, async () => {
+      if (backup.replaceHistory) await db.history.clear();
+      if (backup.replaceProgress) await db.progress.clear();
+      await db.history.bulkPut(backup.history);
+      await db.progress.bulkPut(backup.progress);
+      const excess = await db.history.count() - MAX_HISTORY;
+      if (excess > 0) {
+        const oldest = await db.history.orderBy('timestamp').limit(excess).primaryKeys();
+        await db.history.bulkDelete(oldest);
+      }
+      if (backup.settings !== undefined) {
+        localStorage.setItem(PERSIST_KEY, backup.settings);
+        changedSettings = true;
+      }
+    });
+  } catch (error) {
+    if (changedSettings) {
+      if (previous === null) localStorage.removeItem(PERSIST_KEY);
+      else localStorage.setItem(PERSIST_KEY, previous);
     }
+    throw error;
   }
 }
 

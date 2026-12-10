@@ -2,6 +2,7 @@
 import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import type { BrandDirectoryPage } from '@/lib/brand-directory';
+import { request } from '@/lib/client-api';
 import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
@@ -124,10 +125,7 @@ function BrandCollection({
         sort,
         page: String(pageParam),
       });
-      const res = await fetch(`/api/brands/catalog?${p}`, { signal });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || '目录加载失败');
-      return data;
+      return request<BrandDirectoryPage>(`/api/brands/catalog?${p}`, { signal });
     },
     getNextPageParam: (page) => page.nextPage ?? undefined,
     staleTime: 30 * 60 * 1000,

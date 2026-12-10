@@ -13,7 +13,7 @@ import type { SearchResultItem, SourceSearchOutcome } from '@/lib/types';
 import { SearchHistoryDropdown, useSearchHistory } from '@/components/search-history';
 import { cn, formatDisableTtl, validateSourceUrl } from '@/lib/utils';
 import { useToast } from '@/components/toast';
-import { EmptyState } from '@/components/states';
+import { EmptyState, ErrorState } from '@/components/states';
 import { Icon } from '@/components/icon';
 import { SiteFooter } from '@/components/site-footer';
 
@@ -48,7 +48,7 @@ function HomeContent() {
   const [input, setInput] = useState(urlQuery);
   const [detailItem, setDetailItem] = useState<SearchResultItem | null>(null);
   /** 流式搜索中已结算的源（data 就绪前用于增量渲染） */
-  const [streamedOutcomes, setStreamedOutcomes] = useState<SourceSearchOutcome[]>([]);
+  const [stream, setStream] = useState<{ key: string; outcomes: SourceSearchOutcome[] }>({ key: '', outcomes: [] });
   const inputRef = useRef<HTMLInputElement>(null);
 
   // URL 驱动搜索：?s= 变化时回填输入框
@@ -62,7 +62,7 @@ function HomeContent() {
     envSources.find((a) => a.key === key)?.name ??
     key;
 
-  const selectedSources = useMemo(() => {
+  const configuredSources = useMemo(() => {
     // selectedKeys 可能含历史残留的重复 key：按 key 去重，避免同源重复搜索
     const seen = new Set<string>();
     return selectedKeys
@@ -72,11 +72,17 @@ function HomeContent() {
         seen.add(s.key);
         return true;
       })
-      // 自动停用期内的源不参与搜索（到期自动恢复）
-      .filter((s) => !isSourceDisabled({ sourceHealth }, s.key))
       // 所属订阅被整体停用的源同样跳过（无损：各源勾选状态保留，重新启用即恢复）
       .filter((s) => !isInDisabledSubscription({ subscriptions }, s.key));
-  }, [customAPIs, envSources, selectedKeys, sourceHealth, subscriptions]);
+  }, [customAPIs, envSources, selectedKeys, subscriptions]);
+  const selectedSources = useMemo(
+    () => configuredSources.filter((s) => !isSourceDisabled({ sourceHealth }, s.key)),
+    [configuredSources, sourceHealth],
+  );
+  // Source edits invalidate search results; health updates from this very search
+  // do not start it again. Streamed rows always belong to one query identity.
+  const searchKey = JSON.stringify([urlQuery, configuredSources, yellowFilter]);
+  const streamedOutcomes = useMemo(() => stream.key === searchKey ? stream.outcomes : [], [stream, searchKey]);
   const disabledSources = useMemo(
     () => selectedKeys.filter((key) => isSourceDisabled({ sourceHealth }, key)),
     [selectedKeys, sourceHealth]
@@ -91,15 +97,18 @@ function HomeContent() {
   );
 
   const searchQuery = useQuery({
-    queryKey: ['search', urlQuery, selectedKeys, yellowFilter],
+    queryKey: ['search', searchKey],
     // 与 runSearch 的截断规则保持一致：顶栏搜索 / 手动构造长链接不会绕过上限
     queryFn: ({ signal }) => {
-      setStreamedOutcomes([]);
+      setStream({ key: searchKey, outcomes: [] });
       return api.search(urlQuery.slice(0, 100), selectedSources, yellowFilter, {
         signal,
         // 逐源结算即更新：结果边搜边渲染，同时滚动健康度
         onSource: (outcome) => {
-          setStreamedOutcomes((prev) => [...prev, outcome]);
+          if (signal.aborted) return;
+          setStream((prev) => prev.key === searchKey
+            ? { key: searchKey, outcomes: [...prev.outcomes, outcome] }
+            : prev);
           for (const ev of useAppStore.getState().recordSourceHealth([outcome])) {
             toast(
               ev.permanent
@@ -114,6 +123,7 @@ function HomeContent() {
     enabled: Boolean(urlQuery) && selectedSources.length > 0,
     // 5 分钟内从播放页返回时直接使用缓存，不重新搜索（服务端另有 60s 结果缓存兜底）
     staleTime: 300_000,
+    retry: false,
   });
 
   // 最近搜索改为搜索框下拉（聚焦展开、按输入过滤），不再常驻首屏
@@ -147,8 +157,8 @@ function HomeContent() {
     [streamedOutcomes]
   );
   const list = useMemo(
-    () => searchQuery.data?.list ?? (isSearching ? streamedList : []),
-    [searchQuery.data, isSearching, streamedList]
+    () => searchQuery.data?.list ?? streamedList,
+    [searchQuery.data, streamedList]
   );
   const failures =
     searchQuery.data?.failures ??
@@ -158,10 +168,10 @@ function HomeContent() {
   // 跨源同名聚合：同名影片合并为一张卡片，展开后可选择具体来源
   const groups = useMemo(() => aggregateResults(list), [list]);
 
-  // 分批渲染：新一次搜索（groups 变化）时重置回首批
+  // Reset for a new search, never when a late source appends more results.
   const [visibleCount, setVisibleCount] = useState(RESULT_PAGE_SIZE);
   const visibleGroups = useMemo(() => groups.slice(0, visibleCount), [groups, visibleCount]);
-  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [groups]);
+  useEffect(() => setVisibleCount(RESULT_PAGE_SIZE), [searchKey]);
 
   return (
     <div className="min-h-screen flex flex-col">
@@ -309,7 +319,14 @@ function HomeContent() {
               </div>
             )}
 
-            {selectedSources.length === 0 ? (
+            {searchQuery.isError && (
+              <ErrorState
+                message={searchQuery.error instanceof Error ? searchQuery.error.message : '搜索暂时失败，请检查网络后重试'}
+                onRetry={() => void searchQuery.refetch()}
+                className="!py-6"
+              />
+            )}
+            {selectedSources.length === 0 && !list.length && !isSearching ? (
               <NoSourceGuide hasSources={customAPIs.length > 0 || envSources.length > 0} />
             ) : list.length > 0 ? (
               <>
@@ -336,14 +353,14 @@ function HomeContent() {
               </>
             ) : isSearching ? (
               <ResultsSkeleton />
-            ) : (
+            ) : !searchQuery.isError ? (
               <EmptyState
                 icon="search"
                 title="没有找到匹配的结果"
                 description="请尝试其他关键词或更换点播源"
                 className="!py-16"
               />
-            )}
+            ) : null}
           </section>
         )}
 
@@ -384,7 +401,7 @@ function NoSourceGuide({ hasSources = false }: { hasSources?: boolean }) {
           <>打开侧栏「设置」，勾选要参与搜索的点播源后重新搜索。</>
         ) : (
           <>
-            haruTV 不内置片源。打开侧栏「设置 → 源管理」，填入一个
+            打开侧栏「设置 → 源管理」，添加一个
             Apple CMS 采集站地址（如 <code className="text-accent text-xs">https://example.com/api.php/provide/vod</code>），
             勾选后即可开始搜索。
           </>

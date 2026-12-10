@@ -73,11 +73,12 @@ export async function fetchWithSafeRedirects(
     let current = url;
     // headerTimeout 超时即 abort 内部 controller；外部 signal（调用方死线/客户端断开）链入同一 controller
     const controller = new AbortController();
-    if (init.signal) {
-      if (init.signal.aborted) controller.abort(init.signal.reason);
-      else init.signal.addEventListener('abort', () => controller.abort(init.signal?.reason), { once: true });
-    }
+    const signal = init.signal
+      ? AbortSignal.any([init.signal, controller.signal])
+      : controller.signal;
+    let requestInit = { ...init, headers: new Headers(init.headers) };
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      signal.throwIfAborted();
       const verdict = allowPrivate
         ? await checkLiveUrlAllowed(current)
         : await checkUpstreamAllowed(current);
@@ -87,7 +88,7 @@ export async function fetchWithSafeRedirects(
       const timer = headerTimeoutMs ? setTimeout(() => controller.abort(), headerTimeoutMs) : null;
       let res: Response;
       try {
-        res = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
+        res = await fetch(current, { ...requestInit, signal, redirect: 'manual' });
       } catch (err: unknown) {
         normalizeSSRFError(err);
       } finally {
@@ -96,7 +97,21 @@ export async function fetchWithSafeRedirects(
       if (!REDIRECT_STATUSES.has(res.status)) return { res, finalUrl: current };
       const location = res.headers.get('location');
       if (!location) return { res, finalUrl: current };
-      current = new URL(location, current).href;
+      // Release unread redirect bodies before opening the next connection.
+      await res.body?.cancel().catch(() => {});
+      const next = new URL(location, current);
+      if (next.origin !== new URL(current).origin) {
+        for (const header of ['authorization', 'cookie', 'proxy-authorization'])
+          requestInit.headers.delete(header);
+      }
+      const method = (requestInit.method || 'GET').toUpperCase();
+      if ((res.status === 303 && method !== 'HEAD') ||
+          ([301, 302].includes(res.status) && method === 'POST')) {
+        requestInit = { ...requestInit, method: 'GET', body: undefined };
+        for (const header of ['content-type', 'content-length', 'content-encoding', 'content-language', 'content-location'])
+          requestInit.headers.delete(header);
+      }
+      current = next.href;
     }
     throw new Error('重定向次数过多');
   });
@@ -135,6 +150,7 @@ export async function fetchUpstreamWithMeta(url: string, options: FetchOptions =
       return await fetchWithSafeRedirects(url, { ...init, signal }, { allowPrivate });
     } catch (err) {
       lastError = err;
+      if (signal.aborted) throw err;
     }
   }
   throw lastError instanceof Error ? lastError : new Error('上游请求失败');
@@ -149,25 +165,30 @@ export async function fetchUpstreamJson<T = unknown>(url: string, options: Fetch
 
 /** 内存 TTL 缓存（豆瓣推荐等热点数据） */
 const cache = new Map<string, { value: unknown; expiresAt: number }>();
+const MAX_CACHE_ENTRIES = 500;
 
 export function getCache<T>(key: string): T | undefined {
   const entry = cache.get(key);
   if (!entry) return undefined;
-  if (Date.now() > entry.expiresAt) {
+  if (Date.now() >= entry.expiresAt) {
     cache.delete(key);
     return undefined;
   }
+  // Refresh recency without extending the original expiry.
+  cache.delete(key);
+  cache.set(key, entry);
   return entry.value as T;
 }
 
 export function setCache(key: string, value: unknown, ttlMs: number): void {
-  if (cache.size > 500) {
-    // 简单防膨胀：超限时清掉最早过期的条目
-    const now = Date.now();
-    for (const [k, v] of cache) {
-      if (now > v.expiresAt) cache.delete(k);
-    }
-    if (cache.size > 500) cache.clear();
-  }
-  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+  cache.delete(key);
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) return;
+  const now = Date.now();
+  if (cache.size >= MAX_CACHE_ENTRIES)
+    for (const [k, v] of cache)
+      if (now >= v.expiresAt) cache.delete(k);
+  // Evict only the least recently used entry, keeping hot metadata available.
+  while (cache.size >= MAX_CACHE_ENTRIES)
+    cache.delete(cache.keys().next().value!);
+  cache.set(key, { value, expiresAt: now + ttlMs });
 }

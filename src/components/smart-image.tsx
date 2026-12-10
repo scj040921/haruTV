@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { buildImageCandidates } from '@/lib/utils';
 
 interface SmartImageProps {
@@ -21,7 +21,13 @@ interface SmartImageProps {
  * 全部失败后触发 onExhausted 并停止渲染，由调用方展示占位图。
  * referrerPolicy=no-referrer：不向图床暴露来源页，规避部分站点的 Referer 校验。
  */
-export function SmartImage({
+export function SmartImage(props: SmartImageProps) {
+  // Remount the fallback chain synchronously: an exhausted previous URL must not
+  // hide the next poster for a frame or forward a late error to the new URL.
+  return <ImageCandidates key={JSON.stringify([props.url, props.mode, props.customProxy])} {...props} />;
+}
+
+function ImageCandidates({
   url,
   mode,
   customProxy = '',
@@ -30,11 +36,9 @@ export function SmartImage({
   loading = 'lazy',
   onExhausted,
 }: SmartImageProps) {
-  const candidates = buildImageCandidates(url, mode, customProxy);
+  const candidates = useMemo(() => buildImageCandidates(url, mode, customProxy), [url, mode, customProxy]);
   const [idx, setIdx] = useState(0);
 
-  // 地址或加载方式变化时重置降级进度
-  useEffect(() => setIdx(0), [url, mode, customProxy]);
   useEffect(() => {
     if (idx >= candidates.length) onExhausted?.();
     // 候选数组随 url/mode 变化，length 是充分的稳定信号
@@ -45,12 +49,14 @@ export function SmartImage({
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
+      key={src}
       src={src}
       alt={alt}
       className={className}
       loading={loading}
+      decoding="async"
       referrerPolicy="no-referrer"
-      onError={() => setIdx((i) => i + 1)}
+      onError={() => setIdx((i) => candidates[i] === src ? i + 1 : i)}
     />
   );
 }

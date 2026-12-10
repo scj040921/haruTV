@@ -16,10 +16,10 @@ interface SearchBody {
 /** 搜索结果短缓存：同一关键词 + 同一组源在 TTL 内直接返回（播放页返回搜索页等场景） */
 const SEARCH_CACHE_TTL = 60 * 1000;
 
-/** 缓存键：wd + 成人过滤 + 排序后的源地址集合（直接用完整字符串，避免哈希碰撞串缓存） */
+/** Include source identity and metadata: cached rows must still resolve after a source is edited or re-imported. */
 function searchCacheKey(wd: string, sources: SourceConfig[], filterAdult: boolean): string {
-  const urls = sources.map((s) => s.url.replace(/\/+$/, '')).sort().join('|');
-  return `search:${wd}\n${filterAdult ? 1 : 0}\n${urls}`;
+  const identities = sources.map((s) => JSON.stringify([s.key, s.name, s.url, Boolean(s.isAdult)])).sort();
+  return `search:${JSON.stringify([wd, filterAdult, identities])}`;
 }
 
 /**
@@ -56,7 +56,8 @@ function isTimeoutError(err: unknown): boolean {
  * 整源受 SEARCH_SOURCE_TIMEOUT_MS 总死线约束。
  * 旧版在浏览器里打满 N 个请求（暴露用户 IP、无法缓存、超时失控），现全部上移。
  */
-async function searchSource(source: SourceConfig, wd: string): Promise<SourceSearchOutcome> {
+async function searchSource(source: SourceConfig, wd: string, signal?: AbortSignal): Promise<SourceSearchOutcome> {
+  signal?.throwIfAborted();
   const start = Date.now();
   const finish = (outcome: Omit<SourceSearchOutcome, 'ms'>): SourceSearchOutcome => ({
     ...outcome,
@@ -68,12 +69,14 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
   }
   // 用户可控地址发起服务端请求，必须先过 SSRF 校验（协议白名单 + 内网/保留地址）
   const verdict = await checkUpstreamAllowed(source.url);
+  signal?.throwIfAborted();
   if (!verdict.ok) {
     return finish({ sourceKey: source.key, ok: false, list: [], error: verdict.reason });
   }
 
   // 死线到点中断该源所有在途分页请求，避免后台继续空耗
   const controller = new AbortController();
+  const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<SourceSearchOutcome>((resolve) => {
     deadlineTimer = setTimeout(() => {
@@ -96,7 +99,7 @@ async function searchSource(source: SourceConfig, wd: string): Promise<SourceSea
     const res = await fetchUpstream(api, {
       timeoutMs: 8000,
       headers: cmsRequestHeaders(),
-      signal: controller.signal,
+      signal: requestSignal,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
@@ -199,7 +202,9 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: '请求格式错误' }, { status: 400 });
   }
 
-  const wd = (body.wd || '').trim();
+  if (!body || typeof body !== 'object' || typeof body.wd !== 'string')
+    return NextResponse.json({ error: '搜索关键词无效' }, { status: 400 });
+  const wd = body.wd.trim();
   if (!wd || wd.length > 100) {
     return NextResponse.json({ error: '搜索关键词无效' }, { status: 400 });
   }
@@ -207,7 +212,14 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: '请至少选择一个点播源' }, { status: 400 });
   }
   const sources = body.sources.slice(0, 50);
+  if (sources.some((source) => !source || typeof source !== 'object' ||
+      typeof source.key !== 'string' || !source.key.trim() || source.key.length > 500 ||
+      typeof source.name !== 'string' || !source.name.trim() || source.name.length > 500 ||
+      typeof source.url !== 'string' || !source.url.trim() || source.url.length > 4096 ||
+      (source.isAdult !== undefined && typeof source.isAdult !== 'boolean')))
+    return NextResponse.json({ error: '点播源配置无效，请检查源管理中的配置' }, { status: 400 });
   const filterAdult = body.filterAdult !== false;
+  if (req.signal.aborted) return new Response(null, { status: 499 });
 
   const cacheKey = searchCacheKey(wd, sources, filterAdult);
   const cached = getCache<SearchResponse>(cacheKey);
@@ -224,45 +236,57 @@ export async function POST(req: Request) {
 
   const isStream = new URL(req.url).searchParams.get('stream') === '1';
   if (!isStream) {
-    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd)));
+    const outcomes = await Promise.all(sources.map((source) => searchSource(source, wd, req.signal)))
+      .catch((error) => { if (req.signal.aborted) return null; throw error; });
+    if (!outcomes || req.signal.aborted) return new Response(null, { status: 499 });
     const payload = aggregateOutcomes(outcomes, wd, filterAdult);
     setCache(cacheKey, payload, SEARCH_CACHE_TTL);
     return NextResponse.json(payload);
   }
 
   const encoder = new TextEncoder();
+  const cancellation = new AbortController();
+  const signal = AbortSignal.any([req.signal, cancellation.signal]);
   const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
+    start(controller) {
       let closed = false;
       const send = (event: SearchStreamEvent) => {
-        if (closed) return;
+        if (closed || signal.aborted) return;
         try {
           controller.enqueue(encoder.encode(JSON.stringify(event) + '\n'));
         } catch {
           closed = true; // 客户端已断开
+          cancellation.abort();
         }
       };
 
-      // 逐源结算即推送；outcomes 按下标回填保证聚合顺序稳定
-      const outcomes: SourceSearchOutcome[] = new Array(sources.length);
-      await Promise.all(
-        sources.map(async (source, i) => {
-          const outcome = await searchSource(source, wd);
-          outcomes[i] = outcome;
-          // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
-          const { list } = aggregateOutcomes([outcome], wd, filterAdult);
-          send({ type: 'source', ...outcome, list });
-        })
-      );
+      // Start synchronously so ReadableStream.cancel can abort pending work.
+      void (async () => {
+        const outcomes: SourceSearchOutcome[] = new Array(sources.length);
+        await Promise.all(
+          sources.map(async (source, i) => {
+            const outcome = await searchSource(source, wd, signal);
+            outcomes[i] = outcome;
+            // 中间结果与最终结果共用去重和过滤规则，避免无关/成人条目短暂出现在页面上。
+            const { list } = aggregateOutcomes([outcome], wd, filterAdult);
+            send({ type: 'source', ...outcome, list });
+          })
+        );
 
-      const payload = aggregateOutcomes(outcomes, wd, filterAdult);
-      setCache(cacheKey, payload, SEARCH_CACHE_TTL);
-      send({ type: 'done', list: payload.list, failures: payload.failures });
-      closed = true;
-      try {
-        controller.close();
-      } catch { /* 已断开 */ }
+        if (!signal.aborted) {
+          const payload = aggregateOutcomes(outcomes, wd, filterAdult);
+          setCache(cacheKey, payload, SEARCH_CACHE_TTL);
+          send({ type: 'done', list: payload.list, failures: payload.failures });
+        }
+      })().catch((error) => {
+        cancellation.abort(error);
+        if (!closed) try { controller.error(error); } catch { /* 已断开 */ }
+      }).finally(() => {
+        closed = true;
+        try { controller.close(); } catch { /* 已断开 */ }
+      });
     },
+    cancel(reason) { cancellation.abort(reason); },
   });
 
   return new Response(stream, {

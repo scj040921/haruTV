@@ -15,6 +15,22 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('paused download cancellation', () => {
+  it('rejects a paused wait immediately when cancelled, without requiring resume', async () => {
+    const pause = new PauseResumeController();
+    const abort = new AbortController();
+    pause.pause();
+    const pending = pause.waitIfPaused(abort.signal);
+    abort.abort();
+    await expect(pending).rejects.toThrow();
+    pause.resume();
+    await expect(pause.waitIfPaused()).resolves.toBeUndefined();
+  });
+  it('does not let an already aborted job proceed while unpaused', async () => {
+    await expect(new PauseResumeController().waitIfPaused(AbortSignal.abort())).rejects.toThrow();
+  });
+});
+
 describe('decryptSegment', () => {
   it('显式 IV：密文往返还原明文', async () => {
     const cipher = await encryptForIv(PLAINTEXT, new Uint8Array(16).fill(0xab));
@@ -142,6 +158,32 @@ function jobOptions(overrides: Partial<DownloadJobOptions> = {}): DownloadJobOpt
 }
 
 describe('runDownloadJob · 源站缺片与存储错误', () => {
+  it('cancels a pending playlist request without retrying or opening a file', async () => {
+    const abort = new AbortController();
+    let started!: () => void;
+    const ready = new Promise<void>((resolve) => { started = resolve; });
+    const fetch = vi.fn((_url, init) => new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true }); started();
+    }));
+    vi.stubGlobal('fetch', fetch);
+    const job = runDownloadJob(jobOptions({ signal: abort.signal }));
+    const rejection = expect(job).rejects.toThrow();
+    await ready; abort.abort(); await rejection;
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+  it.each([2, 3, 9])('concurrent workers reserve each of %s segments exactly once', async (count) => {
+    stubCaches();
+    const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:4\n' + Array.from({ length: count }, (_, i) => `#EXTINF:4,\ns${i}.ts\n`).join('') + '#EXT-X-ENDLIST';
+    const fetch = vi.fn(async (input) => String(input).endsWith('.m3u8')
+      ? new Response(playlist) : new Response(new Uint8Array([Number(/s(\d+)\.ts/.exec(String(input))![1])])));
+    vi.stubGlobal('fetch', fetch);
+    const bytes: number[] = [];
+    const close = vi.fn();
+    await runDownloadJob(jobOptions({ concurrency: 8, target: { kind: 'memory', write: async (chunk) => { bytes.push(...chunk); }, close, abort: async () => {} } }));
+    expect(bytes).toEqual(Array.from({ length: count }, (_, i) => i));
+    expect(fetch).toHaveBeenCalledTimes(count + 1);
+    expect(close).toHaveBeenCalledOnce();
+  });
   it('分片 404 视为确定性缺失：不重试、立即失败并提示换源', async () => {
     stubCaches();
     const calls: string[] = [];

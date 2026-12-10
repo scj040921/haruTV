@@ -4,9 +4,11 @@ import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/lib/db";
 import { useAppStore } from "@/lib/store";
 import { SmartImage } from "./smart-image";
+import { buildHistoryWatchUrl, historyPlaybackState } from '@/lib/history';
 export function HomeWelcome() {
   const selected = useAppStore((s) => s.selectedKeys);
   const mode = useAppStore((s) => s.imageProxyMode);
+  const customProxy = useAppStore((s) => s.customImageProxy);
   const recent = useLiveQuery(() =>
     db.history.orderBy("timestamp").reverse().limit(4).toArray(),
   );
@@ -19,10 +21,12 @@ export function HomeWelcome() {
             <Link href="/library">全部记录 →</Link>
           </div>
           <div className="haru-continue-grid">
-            {recent.map((h) => (
+            {recent.map((h) => {
+              const progress = historyPlaybackState(h);
+              return (
               <Link
                 key={h.id}
-                href={`/watch?source=${encodeURIComponent(h.sourceKey)}&id=${encodeURIComponent(h.vodId)}&index=${h.episodeIndex}&title=${encodeURIComponent(h.title)}`}
+                href={buildHistoryWatchUrl(h)}
                 className="haru-resume-card"
               >
                 <div>
@@ -30,6 +34,7 @@ export function HomeWelcome() {
                     <SmartImage
                       url={h.pic}
                       mode={mode}
+                      customProxy={customProxy}
                       alt=""
                       className="w-full h-full object-cover"
                     />
@@ -38,12 +43,11 @@ export function HomeWelcome() {
                 </div>
                 <h3>{h.title}</h3>
                 <small>
-                  第 {h.episodeIndex + 1} 集 ·{" "}
-                  {Math.floor(h.playbackPosition / 60)} 分钟
+                  第 {h.episodeIndex + 1} 集 · {progress.completed ? '已看完' : `已观看 ${Math.floor(progress.position / 60)} 分钟`}
                 </small>
-                <progress value={h.playbackPosition} max={h.duration || 1} />
+                <progress aria-label={`${h.title}${progress.percent === null ? '总时长未知' : '观看进度'}`} value={progress.percent ?? 0} max={100} />
               </Link>
-            ))}
+            ); })}
           </div>
         </section>
       )}

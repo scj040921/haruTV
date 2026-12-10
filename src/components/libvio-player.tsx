@@ -64,13 +64,16 @@ export function LibvioPlayer(props: {
           if (!restored) {
             restored = true;
             const saved = await latest.current.getRestorePosition();
+              if (cancelled) return;
             if (saved > 10 && saved < state.duration - 2)
               await call({ action: 'seek', time: saved });
           }
-          latest.current.onProgress(state.time || 0, state.duration);
+            if (cancelled) return;
           if (state.ended && !ended) {
             ended = true;
             latest.current.onEnded();
+          } else if (!ended) {
+            latest.current.onProgress(state.time || 0, state.duration);
           }
         }
       } catch (err) {
@@ -107,7 +110,7 @@ export function LibvioPlayer(props: {
       mutation.disconnect();
       window.removeEventListener('resize', sync);
       window.removeEventListener('scroll', sync, true);
-      if (state?.duration) latest.current.onProgress(state.time || 0, state.duration);
+      if (!ended && state?.duration) latest.current.onProgress(state.time || 0, state.duration);
       void call({ action: 'close' });
     };
   }, [props.url, attempt]);
